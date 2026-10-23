@@ -3,6 +3,7 @@ package sqlite
 import (
 	"database/sql"
 	"fmt"
+	"unicode/utf8"
 	"time"
 
 	orm "github.com/medatechnology/simpleorm"
@@ -33,7 +34,10 @@ func open(cfg *SqliteConfig) (*sqliteImpl, error) {
 // normalize converts driver values into stable Go types ([]byte → string).
 func normalize(v interface{}) interface{} {
 	if b, ok := v.([]byte); ok {
-		return string(b)
+		if utf8.Valid(b) {
+			return string(b)
+		}
+		return b
 	}
 	return v
 }
