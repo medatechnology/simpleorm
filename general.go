@@ -78,6 +78,8 @@ type BasicSQLResult struct {
 	Timing       float64
 	RowsAffected int
 	LastInsertID int
+	// InsertedID holds a returned UUID/text/integer ID when available.
+	InsertedID interface{}
 }
 
 type ParametereizedSQL struct {
@@ -239,6 +241,9 @@ func (c *Condition) ToWhereString() (string, []interface{}, error) {
 		logic = "AND" // Default to AND if not specified
 	}
 
+	if logic != "AND" && logic != "OR" {
+		return "", nil, fmt.Errorf("invalid condition logic")
+	}
 	return strings.Join(clauses, fmt.Sprintf(" %s ", logic)), args, nil
 }
 
@@ -262,6 +267,26 @@ func (c *Condition) ToSelectString(tableName string) (string, []interface{}, err
 		return "", nil, err
 	}
 
+	for _, field := range c.GroupBy {
+		if field == "" {
+			return "", nil, ErrInvalidFieldName
+		}
+		if err := ValidateFieldName(field); err != nil {
+			return "", nil, err
+		}
+	}
+	for _, order := range c.OrderBy {
+		parts := strings.Fields(order)
+		if len(parts) < 1 || len(parts) > 2 {
+			return "", nil, ErrInvalidFieldName
+		}
+		if err := ValidateFieldName(parts[0]); err != nil {
+			return "", nil, err
+		}
+		if len(parts) == 2 && !strings.EqualFold(parts[1], "ASC") && !strings.EqualFold(parts[1], "DESC") {
+			return "", nil, ErrInvalidFieldName
+		}
+	}
 	whereClause, values, err := c.ToWhereString()
 	if err != nil {
 		return "", nil, err
@@ -389,10 +414,10 @@ const (
 
 // Join represents a SQL JOIN clause
 type Join struct {
-	Type      JoinType `json:"type"`                 // Type of join (INNER, LEFT, RIGHT, FULL, CROSS)
-	Table     string   `json:"table"`                // Table to join
-	Alias     string   `json:"alias,omitempty"`      // Optional table alias
-	Condition string   `json:"condition,omitempty"`  // Join condition (e.g., "users.id = orders.user_id")
+	Type      JoinType `json:"type"`                // Type of join (INNER, LEFT, RIGHT, FULL, CROSS)
+	Table     string   `json:"table"`               // Table to join
+	Alias     string   `json:"alias,omitempty"`     // Optional table alias
+	Condition string   `json:"condition,omitempty"` // Join condition (e.g., "users.id = orders.user_id")
 }
 
 // CommonTableExpression represents a CTE (WITH clause) in SQL.
@@ -410,11 +435,11 @@ type Join struct {
 //	    },
 //	}
 type CommonTableExpression struct {
-	Name      string        `json:"name"`                 // CTE name (required)
-	Columns   []string      `json:"columns,omitempty"`    // Optional column list
-	Query     *ComplexQuery `json:"query,omitempty"`      // Structured query for CTE
-	RawSQL    string        `json:"raw_sql,omitempty"`    // Raw SQL for complex CTEs
-	Recursive bool          `json:"recursive,omitempty"`  // Whether this is a recursive CTE
+	Name      string        `json:"name"`                // CTE name (required)
+	Columns   []string      `json:"columns,omitempty"`   // Optional column list
+	Query     *ComplexQuery `json:"query,omitempty"`     // Structured query for CTE
+	RawSQL    string        `json:"raw_sql,omitempty"`   // Raw SQL for complex CTEs
+	Recursive bool          `json:"recursive,omitempty"` // Whether this is a recursive CTE
 }
 
 // ToSQL converts a CTE to its SQL representation
@@ -480,19 +505,19 @@ func (cte *CommonTableExpression) ToSQL() (string, []interface{}, error) {
 //	    Limit:     10,
 //	}
 type ComplexQuery struct {
-	Select    []string                 `json:"select,omitempty"`     // Fields to select (default: ["*"])
-	Distinct  bool                     `json:"distinct,omitempty"`   // Add DISTINCT keyword
-	From      string                   `json:"from"`                 // Main table name (required)
-	FromAlias string                   `json:"from_alias,omitempty"` // Alias for main table
-	Joins     []Join                   `json:"joins,omitempty"`      // JOIN clauses
-	Where     *Condition               `json:"where,omitempty"`      // WHERE conditions
-	GroupBy   []string                 `json:"group_by,omitempty"`   // GROUP BY fields
-	Having    string                   `json:"having,omitempty"`     // HAVING clause (raw SQL)
-	OrderBy   []string                 `json:"order_by,omitempty"`   // ORDER BY fields
-	Limit     int                      `json:"limit,omitempty"`      // LIMIT value
-	Offset    int                      `json:"offset,omitempty"`     // OFFSET value
-	CTEs      []CommonTableExpression  `json:"ctes,omitempty"`       // Structured CTEs (recommended)
-	CTERaw    string                   `json:"cte_raw,omitempty"`    // Raw CTE string (for backward compatibility)
+	Select    []string                `json:"select,omitempty"`     // Fields to select (default: ["*"])
+	Distinct  bool                    `json:"distinct,omitempty"`   // Add DISTINCT keyword
+	From      string                  `json:"from"`                 // Main table name (required)
+	FromAlias string                  `json:"from_alias,omitempty"` // Alias for main table
+	Joins     []Join                  `json:"joins,omitempty"`      // JOIN clauses
+	Where     *Condition              `json:"where,omitempty"`      // WHERE conditions
+	GroupBy   []string                `json:"group_by,omitempty"`   // GROUP BY fields
+	Having    string                  `json:"having,omitempty"`     // HAVING clause (raw SQL)
+	OrderBy   []string                `json:"order_by,omitempty"`   // ORDER BY fields
+	Limit     int                     `json:"limit,omitempty"`      // LIMIT value
+	Offset    int                     `json:"offset,omitempty"`     // OFFSET value
+	CTEs      []CommonTableExpression `json:"ctes,omitempty"`       // Structured CTEs (recommended)
+	CTERaw    string                  `json:"cte_raw,omitempty"`    // Raw CTE string (for backward compatibility)
 }
 
 // ToSQL converts a ComplexQuery to a SQL query string with parameterized values.

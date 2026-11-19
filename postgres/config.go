@@ -3,22 +3,26 @@ package postgres
 import (
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
+	"unicode"
+
+	"github.com/lib/pq"
 	"time"
 )
 
 // Default configuration values
 const (
-	DefaultHost                = "localhost"
-	DefaultPort                = 5432
-	DefaultSSLMode             = "disable"
-	DefaultConnectTimeout      = 10 * time.Second
-	DefaultQueryTimeout        = 30 * time.Second
-	DefaultMaxOpenConns        = 25
-	DefaultMaxIdleConns        = 5
-	DefaultConnMaxLifetime     = 5 * time.Minute
-	DefaultConnMaxIdleTime     = 10 * time.Minute
-	DefaultApplicationName     = "simpleorm"
+	DefaultHost            = "localhost"
+	DefaultPort            = 5432
+	DefaultSSLMode         = "disable"
+	DefaultConnectTimeout  = 10 * time.Second
+	DefaultQueryTimeout    = 30 * time.Second
+	DefaultMaxOpenConns    = 25
+	DefaultMaxIdleConns    = 5
+	DefaultConnMaxLifetime = 5 * time.Minute
+	DefaultConnMaxIdleTime = 10 * time.Minute
+	DefaultApplicationName = "simpleorm"
 )
 
 // PostgresConfig holds the configuration for PostgreSQL database connection
@@ -195,37 +199,33 @@ func (c *PostgresConfig) ToSimpleDSN() (string, error) {
 	if err := c.Validate(); err != nil {
 		return "", err
 	}
-
-	var parts []string
-
-	parts = append(parts, fmt.Sprintf("host=%s", c.Host))
-	parts = append(parts, fmt.Sprintf("port=%d", c.Port))
-	parts = append(parts, fmt.Sprintf("user=%s", c.User))
-	parts = append(parts, fmt.Sprintf("password=%s", c.Password))
-	parts = append(parts, fmt.Sprintf("dbname=%s", c.DBName))
-	parts = append(parts, fmt.Sprintf("sslmode=%s", c.SSLMode))
-
+	params := map[string]string{
+		"host": c.Host, "port": strconv.Itoa(c.Port), "user": c.User,
+		"password": c.Password, "dbname": c.DBName, "sslmode": c.SSLMode,
+	}
 	if c.ConnectTimeout > 0 {
-		parts = append(parts, fmt.Sprintf("connect_timeout=%d", int(c.ConnectTimeout.Seconds())))
+		params["connect_timeout"] = strconv.Itoa(int(c.ConnectTimeout.Seconds()))
 	}
-
-	if c.ApplicationName != "" {
-		parts = append(parts, fmt.Sprintf("application_name=%s", c.ApplicationName))
+	for key, value := range map[string]string{"application_name": c.ApplicationName, "search_path": c.SearchPath, "timezone": c.Timezone} {
+		if value != "" {
+			params[key] = value
+		}
 	}
-
-	if c.SearchPath != "" {
-		parts = append(parts, fmt.Sprintf("search_path=%s", c.SearchPath))
-	}
-
-	if c.Timezone != "" {
-		parts = append(parts, fmt.Sprintf("timezone=%s", c.Timezone))
-	}
-
-	// Add extra parameters
 	for key, value := range c.ExtraParams {
-		parts = append(parts, fmt.Sprintf("%s=%s", key, value))
+		params[key] = value
 	}
-
+	parts := make([]string, 0, len(params))
+	escape := strings.NewReplacer(`\`, `\\`, `'`, `\'`)
+	for key, value := range params {
+		if key == "" || strings.ContainsAny(key, " =\t\r\n\\'") {
+			return "", fmt.Errorf("%w: invalid parameter name", ErrPostgresInvalidDSN)
+		}
+		// Empty and whitespace-containing values must not consume the next DSN field.
+		if value == "" || strings.ContainsAny(value, " \t\r\n\\'") {
+			value = "'" + escape.Replace(value) + "'"
+		}
+		parts = append(parts, key+"="+value)
+	}
 	return strings.Join(parts, " "), nil
 }
 
@@ -317,109 +317,118 @@ func (c *PostgresConfig) String() string {
 // Supports both URL format and key=value format
 func ParseDSN(dsn string) (*PostgresConfig, error) {
 	config := NewDefaultConfig()
-
-	// Try to parse as URL first
 	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
-		u, err := url.Parse(dsn)
+		var err error
+		dsn, err = pq.ParseURL(dsn)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrPostgresInvalidDSN, err)
-		}
-
-		// Extract user and password
-		if u.User != nil {
-			config.User = u.User.Username()
-			if password, ok := u.User.Password(); ok {
-				config.Password = password
-			}
-		}
-
-		// Extract host and port
-		if u.Host != "" {
-			parts := strings.Split(u.Host, ":")
-			config.Host = parts[0]
-			if len(parts) > 1 {
-				var port int
-				fmt.Sscanf(parts[1], "%d", &port)
-				if port > 0 {
-					config.Port = port
-				}
-			}
-		}
-
-		// Extract database name
-		config.DBName = strings.TrimPrefix(u.Path, "/")
-
-		// Parse query parameters
-		params := u.Query()
-		if sslmode := params.Get("sslmode"); sslmode != "" {
-			config.SSLMode = sslmode
-		}
-		if appName := params.Get("application_name"); appName != "" {
-			config.ApplicationName = appName
-		}
-		if searchPath := params.Get("search_path"); searchPath != "" {
-			config.SearchPath = searchPath
-		}
-		if tz := params.Get("timezone"); tz != "" {
-			config.Timezone = tz
-		}
-		if timeout := params.Get("connect_timeout"); timeout != "" {
-			var seconds int
-			fmt.Sscanf(timeout, "%d", &seconds)
-			if seconds > 0 {
-				config.ConnectTimeout = time.Duration(seconds) * time.Second
-			}
-		}
-	} else {
-		// Parse key=value format
-		pairs := strings.Split(dsn, " ")
-		for _, pair := range pairs {
-			parts := strings.SplitN(pair, "=", 2)
-			if len(parts) != 2 {
-				continue
-			}
-			key := strings.TrimSpace(parts[0])
-			value := strings.TrimSpace(parts[1])
-
-			switch key {
-			case "host":
-				config.Host = value
-			case "port":
-				var port int
-				fmt.Sscanf(value, "%d", &port)
-				if port > 0 {
-					config.Port = port
-				}
-			case "user":
-				config.User = value
-			case "password":
-				config.Password = value
-			case "dbname":
-				config.DBName = value
-			case "sslmode":
-				config.SSLMode = value
-			case "application_name":
-				config.ApplicationName = value
-			case "search_path":
-				config.SearchPath = value
-			case "timezone":
-				config.Timezone = value
-			case "connect_timeout":
-				var seconds int
-				fmt.Sscanf(value, "%d", &seconds)
-				if seconds > 0 {
-					config.ConnectTimeout = time.Duration(seconds) * time.Second
-				}
-			default:
-				// Store unknown parameters as extra params
-				config.ExtraParams[key] = value
-			}
+			return nil, fmt.Errorf("%w: malformed URL", ErrPostgresInvalidDSN)
 		}
 	}
-
+	params, err := parseDSNParams(dsn)
+	if err != nil {
+		return nil, err
+	}
+	for key, value := range params {
+		switch key {
+		case "host":
+			config.Host = value
+		case "user":
+			config.User = value
+		case "password":
+			config.Password = value
+		case "dbname":
+			config.DBName = value
+		case "sslmode":
+			config.SSLMode = value
+		case "application_name":
+			config.ApplicationName = value
+		case "search_path":
+			config.SearchPath = value
+		case "timezone":
+			config.Timezone = value
+		case "port":
+			n, e := strconv.Atoi(value)
+			if e != nil || n <= 0 || n > 65535 {
+				return nil, fmt.Errorf("%w: invalid port", ErrPostgresInvalidDSN)
+			}
+			config.Port = n
+		case "connect_timeout":
+			n, e := strconv.ParseInt(value, 10, 32)
+			if e != nil || n <= 0 {
+				return nil, fmt.Errorf("%w: invalid connect_timeout", ErrPostgresInvalidDSN)
+			}
+			config.ConnectTimeout = time.Duration(n) * time.Second
+		default:
+			config.ExtraParams[key] = value
+		}
+	}
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
-
 	return config, nil
+}
+
+// parseDSNParams handles libpq single-quoted values and backslash escapes.
+func parseDSNParams(dsn string) (map[string]string, error) {
+	params := make(map[string]string)
+	invalid := func() (map[string]string, error) {
+		return nil, fmt.Errorf("%w: malformed parameters", ErrPostgresInvalidDSN)
+	}
+	input := []rune(dsn)
+	for i := 0; i < len(input); {
+		for i < len(input) && unicode.IsSpace(input[i]) {
+			i++
+		}
+		if i == len(input) {
+			break
+		}
+		start := i
+		for i < len(input) && input[i] != '=' && !unicode.IsSpace(input[i]) {
+			i++
+		}
+		key := string(input[start:i])
+		for i < len(input) && unicode.IsSpace(input[i]) {
+			i++
+		}
+		if key == "" || i == len(input) || input[i] != '=' {
+			return invalid()
+		}
+		i++
+		for i < len(input) && unicode.IsSpace(input[i]) {
+			i++
+		}
+		quoted := i < len(input) && input[i] == '\''
+		if quoted {
+			i++
+		}
+		var value strings.Builder
+		closed := !quoted
+		for i < len(input) {
+			c := input[i]
+			if c == '\\' {
+				i++
+				if i == len(input) {
+					return invalid()
+				}
+				value.WriteRune(input[i])
+				i++
+				continue
+			}
+			if quoted && c == '\'' {
+				i++
+				closed = true
+				break
+			}
+			if !quoted && unicode.IsSpace(c) {
+				break
+			}
+			value.WriteRune(c)
+			i++
+		}
+		if !closed || i < len(input) && !unicode.IsSpace(input[i]) {
+			return invalid()
+		}
+		params[key] = value.String()
+	}
+	return params, nil
 }

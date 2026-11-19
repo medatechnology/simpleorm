@@ -2,6 +2,7 @@
 package postgres
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 // postgres implements the orm.Database interface for PostgreSQL.
 type postgres struct {
+	ctx    context.Context
 	db     *sql.DB        // The underlying database connection pool
 	config PostgresConfig // Configuration for connection management
 }
@@ -19,6 +21,17 @@ type postgres struct {
 // NewDatabase creates a new PostgreSQL database instance.
 // It takes a PostgresConfig and returns an implementation of orm.Database.
 func NewDatabase(config PostgresConfig) (PostgresDirectDB, error) {
+	return NewDatabaseContext(context.Background(), config)
+}
+
+// NewDatabaseContext verifies the connection using the caller's startup deadline.
+func NewDatabaseContext(ctx context.Context, config PostgresConfig) (PostgresDirectDB, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("postgres: context is required")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// Validate the configuration
 	if err := config.Validate(); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrPostgresInvalidConfig, err)
@@ -44,14 +57,14 @@ func NewDatabase(config PostgresConfig) (PostgresDirectDB, error) {
 	db.SetConnMaxIdleTime(config.ConnMaxIdleTime)
 
 	// Ping the database to verify the connection
-	if err = db.Ping(); err != nil {
+	if err = db.PingContext(ctx); err != nil {
 		db.Close() // Clean up the connection on failure
 		wrappedErr := WrapPostgreSQLError(err, "PING", "", "")
 		return nil, fmt.Errorf("%w: %v", ErrPostgresConnectionFailed, wrappedErr)
 	}
 
 	// Validate the connection with additional checks
-	if err = validatePostgreSQLConnection(db); err != nil {
+	if err = validatePostgreSQLConnection(ctx, db); err != nil {
 		db.Close() // Clean up the connection on failure
 		return nil, fmt.Errorf("connection validation failed: %w", err)
 	}
@@ -70,14 +83,17 @@ func (pdb *postgres) Close() error {
 // SelectOne retrieves a single record from the specified table.
 // It returns a orm.DBRecord or an error if no record is found.
 func (pdb *postgres) SelectOne(tableName string) (orm.DBRecord, error) {
+	if err := orm.ValidateTableName(tableName); err != nil {
+		return orm.DBRecord{}, err
+	}
 	query := fmt.Sprintf("SELECT * FROM %s LIMIT 1", tableName)
-	rows, err := pdb.db.Query(query)
+	rows, err := pdb.query(query)
 	if err != nil {
 		return orm.DBRecord{}, fmt.Errorf("failed to execute SelectOne query: %w", err)
 	}
 	defer rows.Close()
 
-	records, err := scanRowsToDBRecords(rows, tableName)
+	records, err := scanRowsToDBRecords(rows, tableName, pdb.ctx != nil)
 	if err != nil {
 		return orm.DBRecord{}, fmt.Errorf("failed to scan rows for SelectOne: %w", err)
 	}
@@ -92,19 +108,22 @@ func (pdb *postgres) SelectOne(tableName string) (orm.DBRecord, error) {
 // SelectMany retrieves multiple records from the specified table.
 // It returns a slice of orm.DBRecord or an error.
 func (pdb *postgres) SelectMany(tableName string) (orm.DBRecords, error) {
+	if err := orm.ValidateTableName(tableName); err != nil {
+		return nil, err
+	}
 	query := fmt.Sprintf("SELECT * FROM %s", tableName)
-	rows, err := pdb.db.Query(query)
+	rows, err := pdb.query(query)
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute SelectMany query: %w", err)
 	}
 	defer rows.Close()
 
-	records, err := scanRowsToDBRecords(rows, tableName)
+	records, err := scanRowsToDBRecords(rows, tableName, pdb.ctx != nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to scan rows for SelectMany: %w", err)
 	}
 
-	if len(records) == 0 {
+	if len(records) == 0 && pdb.ctx == nil {
 		return nil, orm.ErrSQLNoRows // No records found
 	}
 
@@ -115,7 +134,7 @@ func (pdb *postgres) SelectMany(tableName string) (orm.DBRecords, error) {
 // It returns the last insert ID (if applicable) and the number of rows affected.
 func (pdb *postgres) InsertOneDBRecord(record orm.DBRecord, queue bool) orm.BasicSQLResult {
 	// Validate table name
-	if err := orm.ValidateTableName(record.TableName); err != nil {
+	if err := orm.ValidateInsertRecord(record); err != nil {
 		return orm.BasicSQLResult{Error: err}
 	}
 
@@ -138,14 +157,21 @@ func (pdb *postgres) InsertOneDBRecord(record orm.DBRecord, queue bool) orm.Basi
 		strings.Join(placeholders, ", "),
 	)
 
-	var lastInsertID int64
-	err := pdb.db.QueryRow(query, values...).Scan(&lastInsertID)
+	var insertedID interface{}
+	err := pdb.queryRow(query, values...).Scan(&insertedID)
 	if err != nil {
 		return orm.BasicSQLResult{Error: err}
 	}
 
 	// For PostgreSQL, if RETURNING id is successful, we assume 1 row affected.
-	return orm.BasicSQLResult{LastInsertID: int(lastInsertID), RowsAffected: 1}
+	if raw, ok := insertedID.([]byte); ok {
+		insertedID = string(raw)
+	}
+	result := orm.BasicSQLResult{InsertedID: insertedID, RowsAffected: 1}
+	if id, ok := insertedID.(int64); ok {
+		result.LastInsertID = int(id)
+	}
+	return result
 }
 
 // InsertManyDBRecords inserts multiple DBRecords into the database.
@@ -199,7 +225,7 @@ func (pdb *postgres) InsertManyDBRecordsSameTable(records []orm.DBRecord, queue 
 	}
 
 	// Execute the batch INSERT
-	result, err := pdb.db.Exec(batchSQL, values...)
+	result, err := pdb.exec(batchSQL, values...)
 	if err != nil {
 		wrappedErr := WrapPostgreSQLError(err, "INSERT", records[0].TableName, batchSQL)
 		return []orm.BasicSQLResult{{Error: wrappedErr}}, wrappedErr
@@ -279,7 +305,7 @@ func (pdb *postgres) UpdateOneDBRecord(record orm.DBRecord, ignoreKeyOnUpdate bo
 		paramCounter,
 	)
 
-	result, err := pdb.db.Exec(query, values...)
+	result, err := pdb.exec(query, values...)
 	if err != nil {
 		return orm.BasicSQLResult{Error: err}, fmt.Errorf("failed to update record: %w", err)
 	}
@@ -295,7 +321,7 @@ func (pdb *postgres) UpdateOneDBRecord(record orm.DBRecord, ignoreKeyOnUpdate bo
 
 // ExecOneSQLParameterized executes a single parameterized SQL query that does not return rows.
 func (pdb *postgres) ExecOneSQLParameterized(paramSQL orm.ParametereizedSQL) orm.BasicSQLResult {
-	result, err := pdb.db.Exec(paramSQL.Query, paramSQL.Values...)
+	result, err := pdb.exec(paramSQL.Query, paramSQL.Values...)
 	if err != nil {
 		return orm.BasicSQLResult{Error: err}
 	}
@@ -308,7 +334,7 @@ func (pdb *postgres) ExecOneSQLParameterized(paramSQL orm.ParametereizedSQL) orm
 
 // ExecManySQLParameterized executes multiple parameterized SQL queries in a batch.
 func (pdb *postgres) ExecManySQLParameterized(paramSQLs []orm.ParametereizedSQL) ([]orm.BasicSQLResult, error) {
-	tx, err := pdb.db.Begin()
+	tx, err := pdb.db.BeginTx(pdb.context(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to begin transaction: %w", err)
 	}
@@ -316,7 +342,7 @@ func (pdb *postgres) ExecManySQLParameterized(paramSQLs []orm.ParametereizedSQL)
 
 	results := make([]orm.BasicSQLResult, 0, len(paramSQLs))
 	for _, ps := range paramSQLs {
-		result, err := tx.Exec(ps.Query, ps.Values...)
+		result, err := tx.ExecContext(pdb.context(), convertToPostgreSQLPlaceholders(ps.Query), ps.Values...)
 		if err != nil {
 			results = append(results, orm.BasicSQLResult{Error: err})
 			return results, fmt.Errorf("failed to execute SQL: %w", err)
@@ -333,13 +359,13 @@ func (pdb *postgres) ExecManySQLParameterized(paramSQLs []orm.ParametereizedSQL)
 
 // SelectOneSQLParameterized executes a single parameterized SQL query that returns rows.
 func (pdb *postgres) SelectOneSQLParameterized(paramSQL orm.ParametereizedSQL) (orm.DBRecords, error) {
-	rows, err := pdb.db.Query(paramSQL.Query, paramSQL.Values...)
+	rows, err := pdb.query(paramSQL.Query, paramSQL.Values...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute SelectOneSQLParameterized query: %w", err)
 	}
 	defer rows.Close()
 
-	records, err := scanRowsToDBRecords(rows, "") // Table name can be empty if not directly from a table
+	records, err := scanRowsToDBRecords(rows, "", pdb.ctx != nil) // Table name can be empty if not directly from a table
 	if err != nil {
 		return nil, fmt.Errorf("failed to scan rows for SelectOneSQLParameterized: %w", err)
 	}
@@ -351,13 +377,13 @@ func (pdb *postgres) SelectOneSQLParameterized(paramSQL orm.ParametereizedSQL) (
 func (pdb *postgres) SelectManySQLParameterized(paramSQLs []orm.ParametereizedSQL) ([]orm.DBRecords, error) {
 	allResults := make([]orm.DBRecords, 0, len(paramSQLs))
 	for _, ps := range paramSQLs {
-		rows, err := pdb.db.Query(ps.Query, ps.Values...)
+		rows, err := pdb.query(ps.Query, ps.Values...)
 		if err != nil {
 			return nil, fmt.Errorf("failed to execute SelectManySQLParameterized query: %w", err)
 		}
 		defer rows.Close()
 
-		records, err := scanRowsToDBRecords(rows, "") // Table name can be empty
+		records, err := scanRowsToDBRecords(rows, "", pdb.ctx != nil) // Table name can be empty
 		if err != nil {
 			return nil, fmt.Errorf("failed to scan rows for SelectManySQLParameterized: %w", err)
 		}
@@ -365,7 +391,6 @@ func (pdb *postgres) SelectManySQLParameterized(paramSQLs []orm.ParametereizedSQ
 	}
 	return allResults, nil
 }
-
 
 // GetSchema retrieves schema information from PostgreSQL.
 // hideSQL and hideSureSQL parameters are currently ignored as PostgreSQL's information_schema
@@ -386,7 +411,7 @@ func (pdb *postgres) GetSchema(hideSQL, hideSureSQL bool) []orm.SchemaStruct {
 		ORDER BY
 			table_name, ordinal_position;
 	`
-	rows, err := pdb.db.Query(query)
+	rows, err := pdb.query(query)
 	if err != nil {
 		fmt.Printf("Error getting schema: %v\n", err)
 		return nil
@@ -430,7 +455,7 @@ func (pdb *postgres) Status() (orm.NodeStatusStruct, error) {
 
 	// Get PostgreSQL version
 	var version string
-	err := pdb.db.QueryRow("SELECT version()").Scan(&version)
+	err := pdb.queryRow("SELECT version()").Scan(&version)
 	if err != nil {
 		return status, fmt.Errorf("failed to get PostgreSQL version: %w", err)
 	}
@@ -583,13 +608,13 @@ func (pdb *postgres) SelectOneWithCondition(tableName string, condition *orm.Con
 		query += " LIMIT 1"
 	}
 
-	rows, err := pdb.db.Query(query, params...)
+	rows, err := pdb.query(query, params...)
 	if err != nil {
 		return orm.DBRecord{}, fmt.Errorf("failed to execute query: %w", err)
 	}
 	defer rows.Close()
 
-	records, err := scanRowsToDBRecords(rows, tableName)
+	records, err := scanRowsToDBRecords(rows, tableName, pdb.ctx != nil)
 	if err != nil {
 		return orm.DBRecord{}, err
 	}
@@ -612,18 +637,18 @@ func (pdb *postgres) SelectManyWithCondition(tableName string, condition *orm.Co
 		return nil, fmt.Errorf("failed to build query: %w", err)
 	}
 
-	rows, err := pdb.db.Query(query, params...)
+	rows, err := pdb.query(query, params...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute query: %w", err)
 	}
 	defer rows.Close()
 
-	records, err := scanRowsToDBRecords(rows, tableName)
+	records, err := scanRowsToDBRecords(rows, tableName, pdb.ctx != nil)
 	if err != nil {
 		return nil, err
 	}
 
-	if len(records) == 0 {
+	if len(records) == 0 && pdb.ctx == nil {
 		return nil, orm.ErrSQLNoRows
 	}
 
@@ -660,19 +685,19 @@ func (pdb *postgres) SelectManyComplex(query *orm.ComplexQuery) ([]orm.DBRecord,
 	}
 
 	// Execute the query
-	rows, err := pdb.db.Query(sql, params...)
+	rows, err := pdb.query(sql, params...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute complex query: %w", err)
 	}
 	defer rows.Close()
 
 	// Scan results
-	records, err := scanRowsToDBRecords(rows, query.From)
+	records, err := scanRowsToDBRecords(rows, query.From, pdb.ctx != nil)
 	if err != nil {
 		return nil, err
 	}
 
-	if len(records) == 0 {
+	if len(records) == 0 && pdb.ctx == nil {
 		return nil, orm.ErrSQLNoRows
 	}
 
@@ -705,14 +730,14 @@ func (pdb *postgres) SelectOneComplex(query *orm.ComplexQuery) (orm.DBRecord, er
 	}
 
 	// Execute the query
-	rows, err := pdb.db.Query(sql, params...)
+	rows, err := pdb.query(sql, params...)
 	if err != nil {
 		return orm.DBRecord{}, fmt.Errorf("failed to execute complex query: %w", err)
 	}
 	defer rows.Close()
 
 	// Scan results
-	records, err := scanRowsToDBRecords(rows, query.From)
+	records, err := scanRowsToDBRecords(rows, query.From, pdb.ctx != nil)
 	if err != nil {
 		return orm.DBRecord{}, err
 	}
@@ -730,13 +755,13 @@ func (pdb *postgres) SelectOneComplex(query *orm.ComplexQuery) (orm.DBRecord, er
 
 // SelectOneSQL executes a raw SQL query and returns the results.
 func (pdb *postgres) SelectOneSQL(sql string) (orm.DBRecords, error) {
-	rows, err := pdb.db.Query(sql)
+	rows, err := pdb.query(sql)
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute query: %w", err)
 	}
 	defer rows.Close()
 
-	records, err := scanRowsToDBRecords(rows, "")
+	records, err := scanRowsToDBRecords(rows, "", pdb.ctx != nil)
 	if err != nil {
 		return nil, err
 	}
@@ -749,12 +774,12 @@ func (pdb *postgres) SelectManySQL(sqls []string) ([]orm.DBRecords, error) {
 	results := make([]orm.DBRecords, 0, len(sqls))
 
 	for _, sql := range sqls {
-		rows, err := pdb.db.Query(sql)
+		rows, err := pdb.query(sql)
 		if err != nil {
 			return results, fmt.Errorf("failed to execute query: %w", err)
 		}
 
-		records, err := scanRowsToDBRecords(rows, "")
+		records, err := scanRowsToDBRecords(rows, "", pdb.ctx != nil)
 		rows.Close()
 		if err != nil {
 			if err == orm.ErrSQLNoRows {
@@ -808,7 +833,7 @@ func (pdb *postgres) SelectOnlyOneSQLParameterized(paramSQL orm.ParametereizedSQ
 
 // ExecOneSQL executes a raw SQL query that does not return rows.
 func (pdb *postgres) ExecOneSQL(sql string) orm.BasicSQLResult {
-	result, err := pdb.db.Exec(sql)
+	result, err := pdb.exec(sql)
 	if err != nil {
 		return orm.BasicSQLResult{Error: err}
 	}
@@ -827,14 +852,14 @@ func (pdb *postgres) ExecOneSQL(sql string) orm.BasicSQLResult {
 func (pdb *postgres) ExecManySQL(sqls []string) ([]orm.BasicSQLResult, error) {
 	results := make([]orm.BasicSQLResult, 0, len(sqls))
 
-	tx, err := pdb.db.Begin()
+	tx, err := pdb.db.BeginTx(pdb.context(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to begin transaction: %w", err)
 	}
 	defer tx.Rollback()
 
 	for _, sql := range sqls {
-		result, err := tx.Exec(sql)
+		result, err := tx.ExecContext(pdb.context(), sql)
 		if err != nil {
 			results = append(results, orm.BasicSQLResult{Error: err})
 			return results, fmt.Errorf("failed to execute SQL: %w", err)
@@ -858,7 +883,7 @@ func (pdb *postgres) IsConnected() bool {
 	if pdb.db == nil {
 		return false
 	}
-	err := pdb.db.Ping()
+	err := pdb.db.PingContext(pdb.context())
 	return err == nil
 }
 

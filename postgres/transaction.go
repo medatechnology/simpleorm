@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"strings"
@@ -10,18 +11,19 @@ import (
 
 // postgresTransaction implements the orm.Transaction interface
 type postgresTransaction struct {
-	tx *sql.Tx // The underlying database/sql transaction
+	ctx context.Context
+	tx  *sql.Tx // The underlying database/sql transaction
 }
 
 // BeginTransaction starts a new database transaction
 func (pdb *postgres) BeginTransaction() (orm.Transaction, error) {
-	tx, err := pdb.db.Begin()
+	tx, err := pdb.db.BeginTx(pdb.context(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to begin transaction: %w", err)
 	}
 
 	return &postgresTransaction{
-		tx: tx,
+		tx: tx, ctx: pdb.ctx,
 	}, nil
 }
 
@@ -55,7 +57,7 @@ func (ptx *postgresTransaction) ExecOneSQL(sqlStmt string) orm.BasicSQLResult {
 		return orm.BasicSQLResult{Error: fmt.Errorf("transaction is nil or already closed")}
 	}
 
-	result, err := ptx.tx.Exec(sqlStmt)
+	result, err := ptx.exec(sqlStmt)
 	if err != nil {
 		return orm.BasicSQLResult{Error: err}
 	}
@@ -79,7 +81,7 @@ func (ptx *postgresTransaction) ExecOneSQLParameterized(paramSQL orm.Parameterei
 		return orm.BasicSQLResult{Error: fmt.Errorf("transaction is nil or already closed")}
 	}
 
-	result, err := ptx.tx.Exec(paramSQL.Query, paramSQL.Values...)
+	result, err := ptx.exec(paramSQL.Query, paramSQL.Values...)
 	if err != nil {
 		return orm.BasicSQLResult{Error: err}
 	}
@@ -106,7 +108,7 @@ func (ptx *postgresTransaction) ExecManySQL(sqls []string) ([]orm.BasicSQLResult
 	results := make([]orm.BasicSQLResult, 0, len(sqls))
 
 	for _, sqlStmt := range sqls {
-		result, err := ptx.tx.Exec(sqlStmt)
+		result, err := ptx.exec(sqlStmt)
 		if err != nil {
 			results = append(results, orm.BasicSQLResult{Error: err})
 			return results, fmt.Errorf("failed to execute SQL: %w", err)
@@ -133,7 +135,7 @@ func (ptx *postgresTransaction) ExecManySQLParameterized(paramSQLs []orm.Paramet
 	results := make([]orm.BasicSQLResult, 0, len(paramSQLs))
 
 	for _, paramSQL := range paramSQLs {
-		result, err := ptx.tx.Exec(paramSQL.Query, paramSQL.Values...)
+		result, err := ptx.exec(paramSQL.Query, paramSQL.Values...)
 		if err != nil {
 			results = append(results, orm.BasicSQLResult{Error: err})
 			return results, fmt.Errorf("failed to execute parameterized SQL: %w", err)
@@ -157,13 +159,13 @@ func (ptx *postgresTransaction) SelectOneSQL(sqlStmt string) (orm.DBRecords, err
 		return nil, fmt.Errorf("transaction is nil or already closed")
 	}
 
-	rows, err := ptx.tx.Query(sqlStmt)
+	rows, err := ptx.query(sqlStmt)
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute query: %w", err)
 	}
 	defer rows.Close()
 
-	records, err := scanRowsToDBRecords(rows, "")
+	records, err := scanRowsToDBRecords(rows, "", ptx.ctx != nil)
 	if err != nil {
 		return nil, err
 	}
@@ -195,13 +197,13 @@ func (ptx *postgresTransaction) SelectOneSQLParameterized(paramSQL orm.Parameter
 		return nil, fmt.Errorf("transaction is nil or already closed")
 	}
 
-	rows, err := ptx.tx.Query(paramSQL.Query, paramSQL.Values...)
+	rows, err := ptx.query(paramSQL.Query, paramSQL.Values...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute parameterized query: %w", err)
 	}
 	defer rows.Close()
 
-	records, err := scanRowsToDBRecords(rows, "")
+	records, err := scanRowsToDBRecords(rows, "", ptx.ctx != nil)
 	if err != nil {
 		return nil, err
 	}
@@ -234,7 +236,7 @@ func (ptx *postgresTransaction) InsertOneDBRecord(record orm.DBRecord) orm.Basic
 	}
 
 	// Validate table name
-	if err := orm.ValidateTableName(record.TableName); err != nil {
+	if err := orm.ValidateInsertRecord(record); err != nil {
 		return orm.BasicSQLResult{Error: err}
 	}
 
@@ -257,7 +259,7 @@ func (ptx *postgresTransaction) InsertOneDBRecord(record orm.DBRecord) orm.Basic
 		strings.Join(placeholders, ", "),
 	)
 
-	result, err := ptx.tx.Exec(query, values...)
+	result, err := ptx.exec(query, values...)
 	if err != nil {
 		return orm.BasicSQLResult{Error: err}
 	}
@@ -322,7 +324,7 @@ func (ptx *postgresTransaction) InsertManyDBRecordsSameTable(records []orm.DBRec
 	}
 
 	// Execute the batch INSERT
-	result, err := ptx.tx.Exec(batchSQL, values...)
+	result, err := ptx.exec(batchSQL, values...)
 	if err != nil {
 		wrappedErr := WrapPostgreSQLError(err, "INSERT", records[0].TableName, batchSQL)
 		return []orm.BasicSQLResult{{Error: wrappedErr}}, wrappedErr

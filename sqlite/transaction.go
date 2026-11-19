@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"context"
 	"database/sql"
 	"time"
 
@@ -9,7 +10,8 @@ import (
 
 // sqliteTransaction implements orm.Transaction over a database/sql transaction.
 type sqliteTransaction struct {
-	tx *sql.Tx
+	ctx context.Context
+	tx  *sql.Tx
 }
 
 func (t *sqliteTransaction) Commit() error   { return t.tx.Commit() }
@@ -17,7 +19,7 @@ func (t *sqliteTransaction) Rollback() error { return t.tx.Rollback() }
 
 func (t *sqliteTransaction) exec(query string, args ...interface{}) orm.BasicSQLResult {
 	start := time.Now()
-	res, err := t.tx.Exec(query, args...)
+	res, err := t.tx.ExecContext(t.context(), query, args...)
 	r := orm.BasicSQLResult{Error: err, Timing: time.Since(start).Seconds()}
 	if err == nil {
 		if id, e := res.LastInsertId(); e == nil {
@@ -31,7 +33,7 @@ func (t *sqliteTransaction) exec(query string, args ...interface{}) orm.BasicSQL
 }
 
 func (t *sqliteTransaction) query(query string, args ...interface{}) (orm.DBRecords, error) {
-	rows, err := t.tx.Query(query, args...)
+	rows, err := t.tx.QueryContext(t.context(), query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -105,6 +107,9 @@ func (t *sqliteTransaction) SelectOnlyOneSQLParameterized(p orm.ParametereizedSQ
 }
 
 func (t *sqliteTransaction) InsertOneDBRecord(rec orm.DBRecord) orm.BasicSQLResult {
+	if err := orm.ValidateInsertRecord(rec); err != nil {
+		return orm.BasicSQLResult{Error: err}
+	}
 	q, values := rec.ToInsertSQLParameterized()
 	return t.exec(q, values...)
 }
@@ -122,6 +127,9 @@ func (t *sqliteTransaction) InsertManyDBRecords(recs []orm.DBRecord) ([]orm.Basi
 }
 
 func (t *sqliteTransaction) InsertManyDBRecordsSameTable(recs []orm.DBRecord) ([]orm.BasicSQLResult, error) {
+	if err := orm.ValidateInsertBatch(recs); err != nil {
+		return nil, err
+	}
 	statements := orm.DBRecords(recs).ToInsertSQLParameterized()
 	out := make([]orm.BasicSQLResult, 0, len(statements))
 	for _, p := range statements {
@@ -139,8 +147,7 @@ func (t *sqliteTransaction) InsertOneTableStruct(obj orm.TableStruct) orm.BasicS
 	if err := rec.FromStruct(obj); err != nil {
 		return orm.BasicSQLResult{Error: err}
 	}
-	q, values := rec.ToInsertSQLParameterized()
-	return t.exec(q, values...)
+	return t.InsertOneDBRecord(rec)
 }
 
 func (t *sqliteTransaction) InsertManyTableStructs(objs []orm.TableStruct) ([]orm.BasicSQLResult, error) {

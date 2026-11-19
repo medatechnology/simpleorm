@@ -5,6 +5,17 @@ All notable changes to SimpleORM will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+- Add optional context-aware PostgreSQL/SQLite views, startup deadlines, and native
+  database/sql pool/transaction access without changing the base interfaces.
+- Preserve quoted SQL while binding PostgreSQL portable parameters; support UUID
+  insert results and preserve binary BYTEA/BLOB values.
+- Make SQLite database-level statement batches atomic and validate insert/condition
+  structure before building SQL.
+- Escape PostgreSQL DSN values and preserve quoted/IPv6/extra connection parameters.
+- Add a shared SQLite/PostgreSQL persistence contract and regression tests.
+
 ## [0.2.0] - 2025-12-02
 
 ### Added - Transaction Support 🎉

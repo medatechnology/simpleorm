@@ -1521,3 +1521,61 @@ fmt.Printf("Raw SQL: %s\n", rawSQL)
 ```
 
 This comprehensive guide covers all the major features of SimpleORM. For implementation-specific details, see the individual database implementation READMEs (e.g., RQLite implementation).
+## PostgreSQL and SQLite request contexts
+
+Both local SQL drivers implement the optional `orm.ContextDatabase` capability;
+`orm.Database` and `orm.Transaction` keep their existing method sets. Other driver
+implementations are unchanged. Constructors also expose `NewDatabaseContext`
+for startup connection deadlines.
+
+```go
+capable, ok := database.(orm.ContextDatabase)
+if !ok {
+    return errors.New("context-aware SQL driver required")
+}
+requestDB := capable.WithContext(ctx)
+rows, err := requestDB.SelectOneSQLParameterized(orm.ParametereizedSQL{
+    Query: "SELECT id FROM users WHERE email = ?",
+    Values: []interface{}{email},
+})
+```
+
+The view shares its pool with the original database: close that pool once, through
+its original owner. It does not capture a context on the shared original handle.
+Queries and transactions begun through the view honor cancellation/deadlines.
+Collection queries on context-bound views return an empty result without an
+error; legacy PostgreSQL handles retain ErrSQLNoRows. Single-row queries continue
+to enforce their existing cardinality rules.
+
+For transactional infrastructure (for example River), use
+`BeginTransactionContext(ctx, opts)` and assert `orm.SQLTransaction` to obtain
+`SQLTx() *sql.Tx`. `SQLDB()` exposes the same pool. Native statements and ORM
+statements then commit or roll back together. Native SQL bypasses ORM safeguards
+and is for trusted infrastructure, not client-provided queries. A failing explicit
+transaction must be rolled back by its owner.
+
+Parameterized PostgreSQL execution accepts portable `?` placeholders as well as
+native `$N` statements; do not mix styles. Quoted strings, identifiers, comments,
+and dollar-quoted strings are preserved. In portable SQL, escape a PostgreSQL
+literal `?` operator as `??`. Raw statements without arguments are unchanged.
+Values must use parameters; SQL fragments in ComplexQuery and raw APIs remain
+trusted-code inputs. Structural Condition fields accept identifiers, AND/OR,
+and simple order fields with optional ASC/DESC; raw expressions belong in the
+explicit raw/complex API and must never come from untrusted input.
+
+PostgreSQL inserts support UUID IDs via `BasicSQLResult.InsertedID`; numeric IDs
+also retain LastInsertID. Explicit client-generated UUIDs remain available to
+callers without inspecting the result. Binary BYTEA/BLOB columns remain []byte,
+even when their contents form valid UTF-8. Same-table insert batches reject
+mismatched tables/columns. Database-level ExecMany batches, including SQLite
+same-table bulk inserts, commit atomically. Plain InsertManyDBRecords retains its
+legacy per-record behavior; use an explicit transaction for atomic multi-table
+work. PostgreSQL DSN serialization now escapes empty/quoted values; ParseDSN
+supports quoted libpq values, IPv6 URLs, and extra URL connection parameters.
+
+Run `go test -race ./...` and `go vet ./...`. Set
+`SIMPLEORM_TEST_POSTGRES_DSN` to a **disposable test database** to run the shared
+PostgreSQL contract as well as SQLite; otherwise PostgreSQL integration is skipped.
+The contract creates and drops uniquely named test tables. This library capability
+does not migrate application schemas/data, enforce tenant isolation on raw SQL,
+or establish production readiness of a queue adapter.

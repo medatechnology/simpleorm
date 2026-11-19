@@ -4,6 +4,7 @@
 package sqlite
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -91,6 +92,17 @@ func (s *sqliteDB) Close() error { return s.db.Close() }
 // NewDatabase opens (creating if needed) the SQLite file and returns a driver
 // instance implementing orm.Database.
 func NewDatabase(cfg SqliteConfig) (SqliteDirectDB, error) {
+	return NewDatabaseContext(context.Background(), cfg)
+}
+
+// NewDatabaseContext verifies the connection using the caller's startup deadline.
+func NewDatabaseContext(ctx context.Context, cfg SqliteConfig) (SqliteDirectDB, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("sqlite: context is required")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -99,7 +111,7 @@ func NewDatabase(cfg SqliteConfig) (SqliteDirectDB, error) {
 			return nil, fmt.Errorf("sqlite: create dir: %w", err)
 		}
 	}
-	impl, err := open(&cfg)
+	impl, err := open(ctx, &cfg)
 	if err != nil {
 		return nil, err
 	}

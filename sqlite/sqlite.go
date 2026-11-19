@@ -1,21 +1,23 @@
 package sqlite
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
-	"unicode/utf8"
 	"time"
+	"unicode/utf8"
 
 	orm "github.com/medatechnology/simpleorm"
 )
 
 // sqliteImpl holds the database/sql handle. Exposed via SqliteDirectDB.
 type sqliteImpl struct {
-	db *sql.DB
+	db  *sql.DB
+	ctx context.Context
 }
 
 // open connects to the SQLite file with the configured pragmas.
-func open(cfg *SqliteConfig) (*sqliteImpl, error) {
+func open(ctx context.Context, cfg *SqliteConfig) (*sqliteImpl, error) {
 	db, err := sql.Open("sqlite", cfg.dsn())
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: open: %w", err)
@@ -24,7 +26,7 @@ func open(cfg *SqliteConfig) (*sqliteImpl, error) {
 	db.SetMaxIdleConns(cfg.MaxIdleConns)
 	db.SetConnMaxLifetime(0)
 	db.SetConnMaxIdleTime(0)
-	if err := db.Ping(); err != nil {
+	if err := db.PingContext(ctx); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("sqlite: ping: %w", err)
 	}
@@ -44,6 +46,10 @@ func normalize(v interface{}) interface{} {
 
 // scanRows converts sql.Rows into orm.DBRecords keyed by column name.
 func scanRows(rows *sql.Rows, tableName string) (orm.DBRecords, error) {
+	types, err := rows.ColumnTypes()
+	if err != nil {
+		return nil, err
+	}
 	cols, err := rows.Columns()
 	if err != nil {
 		return nil, err
@@ -60,7 +66,11 @@ func scanRows(rows *sql.Rows, tableName string) (orm.DBRecords, error) {
 		}
 		rec := orm.DBRecord{TableName: tableName, Data: map[string]interface{}{}}
 		for i, c := range cols {
-			rec.Data[c] = normalize(vals[i])
+			if b, ok := vals[i].([]byte); ok && types[i].DatabaseTypeName() == "BLOB" {
+				rec.Data[c] = append([]byte{}, b...)
+			} else {
+				rec.Data[c] = normalize(vals[i])
+			}
 		}
 		recs = append(recs, rec)
 	}
@@ -70,7 +80,7 @@ func scanRows(rows *sql.Rows, tableName string) (orm.DBRecords, error) {
 // exec runs a non-query statement and returns a BasicSQLResult.
 func (s *sqliteImpl) exec(query string, args ...interface{}) orm.BasicSQLResult {
 	start := time.Now()
-	res, err := s.db.Exec(query, args...)
+	res, err := s.db.ExecContext(s.context(), query, args...)
 	r := orm.BasicSQLResult{Error: err, Timing: time.Since(start).Seconds()}
 	if err == nil {
 		if id, e := res.LastInsertId(); e == nil {
@@ -85,7 +95,7 @@ func (s *sqliteImpl) exec(query string, args ...interface{}) orm.BasicSQLResult 
 
 // query runs a SELECT and returns records (tableName is only metadata).
 func (s *sqliteImpl) query(tableName, query string, args ...interface{}) (orm.DBRecords, error) {
-	rows, err := s.db.Query(query, args...)
+	rows, err := s.db.QueryContext(s.context(), query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -236,35 +246,43 @@ func (s *sqliteImpl) ExecOneSQLParameterized(p orm.ParametereizedSQL) orm.BasicS
 }
 
 func (s *sqliteImpl) ExecManySQL(sqls []string) ([]orm.BasicSQLResult, error) {
-	out := make([]orm.BasicSQLResult, 0, len(sqls))
-	for _, q := range sqls {
-		if q == "" || q == ";" {
-			continue
-		}
-		r := s.exec(q)
-		if r.Error != nil {
-			return out, r.Error
-		}
-		out = append(out, r)
+	tx, err := s.BeginTransaction()
+	if err != nil {
+		return nil, err
 	}
-	return out, nil
+	defer tx.Rollback()
+	results, err := tx.ExecManySQL(sqls)
+	if err != nil {
+		return results, err
+	}
+	if err := tx.Commit(); err != nil {
+		return results, err
+	}
+	return results, nil
 }
 
 func (s *sqliteImpl) ExecManySQLParameterized(ps []orm.ParametereizedSQL) ([]orm.BasicSQLResult, error) {
-	out := make([]orm.BasicSQLResult, 0, len(ps))
-	for _, p := range ps {
-		r := s.exec(p.Query, p.Values...)
-		if r.Error != nil {
-			return out, r.Error
-		}
-		out = append(out, r)
+	tx, err := s.BeginTransaction()
+	if err != nil {
+		return nil, err
 	}
-	return out, nil
+	defer tx.Rollback()
+	results, err := tx.ExecManySQLParameterized(ps)
+	if err != nil {
+		return results, err
+	}
+	if err := tx.Commit(); err != nil {
+		return results, err
+	}
+	return results, nil
 }
 
 // ─── orm.Database: inserts ───
 
 func (s *sqliteImpl) InsertOneDBRecord(rec orm.DBRecord, queue bool) orm.BasicSQLResult {
+	if err := orm.ValidateInsertRecord(rec); err != nil {
+		return orm.BasicSQLResult{Error: err}
+	}
 	q, values := rec.ToInsertSQLParameterized()
 	return s.exec(q, values...)
 }
@@ -282,16 +300,10 @@ func (s *sqliteImpl) InsertManyDBRecords(recs []orm.DBRecord, queue bool) ([]orm
 }
 
 func (s *sqliteImpl) InsertManyDBRecordsSameTable(recs []orm.DBRecord, queue bool) ([]orm.BasicSQLResult, error) {
-	statements := orm.DBRecords(recs).ToInsertSQLParameterized()
-	out := make([]orm.BasicSQLResult, 0, len(statements))
-	for _, p := range statements {
-		r := s.exec(p.Query, p.Values...)
-		if r.Error != nil {
-			return out, r.Error
-		}
-		out = append(out, r)
+	if err := orm.ValidateInsertBatch(recs); err != nil {
+		return nil, err
 	}
-	return out, nil
+	return s.ExecManySQLParameterized(orm.DBRecords(recs).ToInsertSQLParameterized())
 }
 
 func (s *sqliteImpl) InsertOneTableStruct(obj orm.TableStruct, queue bool) orm.BasicSQLResult {
@@ -299,8 +311,7 @@ func (s *sqliteImpl) InsertOneTableStruct(obj orm.TableStruct, queue bool) orm.B
 	if err := rec.FromStruct(obj); err != nil {
 		return orm.BasicSQLResult{Error: err}
 	}
-	q, values := rec.ToInsertSQLParameterized()
-	return s.exec(q, values...)
+	return s.InsertOneDBRecord(rec, queue)
 }
 
 func (s *sqliteImpl) InsertManyTableStructs(objs []orm.TableStruct, queue bool) ([]orm.BasicSQLResult, error) {
@@ -357,12 +368,12 @@ func (s *sqliteImpl) Status() (orm.NodeStatusStruct, error) {
 		Peers: map[int]orm.StatusStruct{},
 	}
 	var version string
-	if err := s.db.QueryRow("SELECT sqlite_version()").Scan(&version); err == nil {
+	if err := s.db.QueryRowContext(s.context(), "SELECT sqlite_version()").Scan(&version); err == nil {
 		st.Version = version
 	}
 	var pages, pageSize int64
-	if err := s.db.QueryRow("PRAGMA page_count").Scan(&pages); err == nil {
-		if err := s.db.QueryRow("PRAGMA page_size").Scan(&pageSize); err == nil {
+	if err := s.db.QueryRowContext(s.context(), "PRAGMA page_count").Scan(&pages); err == nil {
+		if err := s.db.QueryRowContext(s.context(), "PRAGMA page_size").Scan(&pageSize); err == nil {
 			st.DBSize = pages * pageSize
 		}
 	}
@@ -372,7 +383,7 @@ func (s *sqliteImpl) Status() (orm.NodeStatusStruct, error) {
 // ─── orm.Database: connection ───
 
 func (s *sqliteImpl) IsConnected() bool {
-	return s.db.Ping() == nil
+	return s.db.PingContext(s.context()) == nil
 }
 
 func (s *sqliteImpl) Leader() (string, error) {
@@ -384,9 +395,9 @@ func (s *sqliteImpl) Peers() ([]string, error) {
 }
 
 func (s *sqliteImpl) BeginTransaction() (orm.Transaction, error) {
-	tx, err := s.db.Begin()
+	tx, err := s.db.BeginTx(s.context(), nil)
 	if err != nil {
 		return nil, err
 	}
-	return &sqliteTransaction{tx: tx}, nil
+	return &sqliteTransaction{tx: tx, ctx: s.ctx}, nil
 }

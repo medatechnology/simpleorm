@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"strings"
@@ -11,6 +12,10 @@ import (
 
 // scanRowToDBRecord converts a single sql.Rows to a DBRecord
 func scanRowToDBRecord(rows *sql.Rows, tableName string) (orm.DBRecord, error) {
+	types, err := rows.ColumnTypes()
+	if err != nil {
+		return orm.DBRecord{}, err
+	}
 	columns, err := rows.Columns()
 	if err != nil {
 		return orm.DBRecord{}, fmt.Errorf("failed to get columns: %w", err)
@@ -33,7 +38,11 @@ func scanRowToDBRecord(rows *sql.Rows, tableName string) (orm.DBRecord, error) {
 	// Convert to map
 	data := make(map[string]interface{})
 	for i, col := range columns {
-		data[col] = convertPostgreSQLValue(values[i])
+		if b, ok := values[i].([]byte); ok && strings.EqualFold(types[i].DatabaseTypeName(), "BYTEA") {
+			data[col] = append([]byte{}, b...)
+		} else {
+			data[col] = convertPostgreSQLValue(values[i])
+		}
 	}
 
 	return orm.DBRecord{
@@ -43,7 +52,7 @@ func scanRowToDBRecord(rows *sql.Rows, tableName string) (orm.DBRecord, error) {
 }
 
 // scanRowsToDBRecords converts sql.Rows to DBRecords
-func scanRowsToDBRecords(rows *sql.Rows, tableName string) (orm.DBRecords, error) {
+func scanRowsToDBRecords(rows *sql.Rows, tableName string, allowEmpty ...bool) (orm.DBRecords, error) {
 	var records orm.DBRecords
 
 	for rows.Next() {
@@ -58,7 +67,7 @@ func scanRowsToDBRecords(rows *sql.Rows, tableName string) (orm.DBRecords, error
 		return nil, fmt.Errorf("error iterating rows: %w", err)
 	}
 
-	if len(records) == 0 {
+	if len(records) == 0 && (len(allowEmpty) == 0 || !allowEmpty[0]) {
 		return nil, orm.ErrSQLNoRows
 	}
 
@@ -148,14 +157,14 @@ func convertPostgreSQLValue(value interface{}) interface{} {
 // parsePostgreSQLTime attempts to parse various PostgreSQL time formats
 func parsePostgreSQLTime(str string) (time.Time, error) {
 	formats := []string{
-		"2006-01-02 15:04:05.999999999-07",      // PostgreSQL default with timezone
-		"2006-01-02 15:04:05.999999999",         // PostgreSQL without timezone
-		"2006-01-02 15:04:05-07",                // With timezone
-		"2006-01-02 15:04:05",                   // Without timezone
-		"2006-01-02T15:04:05.999999999Z07:00",   // ISO 8601
-		"2006-01-02T15:04:05Z07:00",             // ISO 8601 without fractional seconds
-		"2006-01-02",                             // Date only
-		"15:04:05",                               // Time only
+		"2006-01-02 15:04:05.999999999-07",    // PostgreSQL default with timezone
+		"2006-01-02 15:04:05.999999999",       // PostgreSQL without timezone
+		"2006-01-02 15:04:05-07",              // With timezone
+		"2006-01-02 15:04:05",                 // Without timezone
+		"2006-01-02T15:04:05.999999999Z07:00", // ISO 8601
+		"2006-01-02T15:04:05Z07:00",           // ISO 8601 without fractional seconds
+		"2006-01-02",                          // Date only
+		"15:04:05",                            // Time only
 		time.RFC3339,
 		time.RFC3339Nano,
 	}
@@ -235,6 +244,9 @@ func extractTableNameFromSQL(sql string) string {
 // buildPostgreSQLBatchInsertSQL builds PostgreSQL-specific bulk insert SQL
 // PostgreSQL uses $1, $2, $3... for parameters instead of ?
 func buildPostgreSQLBatchInsertSQL(records []orm.DBRecord) (string, []interface{}, error) {
+	if err := orm.ValidateInsertBatch(records); err != nil {
+		return "", nil, err
+	}
 	if len(records) == 0 {
 		return "", nil, fmt.Errorf("no records provided")
 	}
@@ -295,22 +307,22 @@ func buildPostgreSQLBatchInsertSQL(records []orm.DBRecord) (string, []interface{
 }
 
 // validatePostgreSQLConnection validates the PostgreSQL connection and returns detailed info
-func validatePostgreSQLConnection(db *sql.DB) error {
+func validatePostgreSQLConnection(ctx context.Context, db *sql.DB) error {
 	// Test basic connectivity
-	if err := db.Ping(); err != nil {
+	if err := db.PingContext(ctx); err != nil {
 		return fmt.Errorf("ping failed: %w", err)
 	}
 
 	// Test a simple query
 	var version string
-	err := db.QueryRow("SELECT version()").Scan(&version)
+	err := db.QueryRowContext(ctx, "SELECT version()").Scan(&version)
 	if err != nil {
 		return fmt.Errorf("version query failed: %w", err)
 	}
 
 	// Check if we can query system catalogs
 	var count int
-	err = db.QueryRow("SELECT COUNT(*) FROM pg_catalog.pg_database").Scan(&count)
+	err = db.QueryRowContext(ctx, "SELECT COUNT(*) FROM pg_catalog.pg_database").Scan(&count)
 	if err != nil {
 		return fmt.Errorf("system catalog query failed: %w", err)
 	}
@@ -319,43 +331,6 @@ func validatePostgreSQLConnection(db *sql.DB) error {
 }
 
 // convertToPostgreSQLPlaceholders converts ? placeholders to PostgreSQL $N placeholders
-func convertToPostgreSQLPlaceholders(query string) string {
-	paramIndex := 1
-	result := ""
-	inQuote := false
-	quoteChar := byte(0)
-
-	for i := 0; i < len(query); i++ {
-		ch := query[i]
-
-		// Track if we're inside a quoted string
-		if ch == '\'' || ch == '"' {
-			if !inQuote {
-				inQuote = true
-				quoteChar = ch
-			} else if ch == quoteChar {
-				// Check if it's an escaped quote
-				if i+1 < len(query) && query[i+1] == ch {
-					result += string(ch)
-					i++ // Skip next character
-					continue
-				}
-				inQuote = false
-			}
-		}
-
-		// Replace ? with $N if not in a quote
-		if ch == '?' && !inQuote {
-			result += fmt.Sprintf("$%d", paramIndex)
-			paramIndex++
-		} else {
-			result += string(ch)
-		}
-	}
-
-	return result
-}
-
 // getPostgreSQLStats retrieves PostgreSQL database statistics
 func getPostgreSQLStats(db *sql.DB, dbName string) (map[string]interface{}, error) {
 	stats := make(map[string]interface{})
