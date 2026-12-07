@@ -198,3 +198,22 @@ func TestStatusAndSchema(t *testing.T) {
 		t.Fatal("IsConnected = false")
 	}
 }
+
+func TestImmediateTransactionsAcquireWriteLockAtBegin(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "immediate.db")
+	database, err := NewDatabase(SqliteConfig{Path: path, WAL: true, BusyTimeout: 100, ImmediateTransactions: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	first, err := database.BeginTransaction()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Rollback()
+	second, err := database.BeginTransaction()
+	if err == nil {
+		second.Rollback()
+		t.Fatal("second transaction unexpectedly acquired the write lock")
+	}
+}

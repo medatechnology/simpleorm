@@ -28,6 +28,8 @@ type SqliteConfig struct {
 	BusyTimeout  int    // busy_timeout in ms
 	MaxOpenConns int
 	MaxIdleConns int
+	// ImmediateTransactions acquires the SQLite write lock when a transaction begins.
+	ImmediateTransactions bool
 }
 
 // NewDefaultConfig returns a SqliteConfig with safe defaults (WAL on).
@@ -46,6 +48,9 @@ func (c *SqliteConfig) dsn() string {
 	params := []string{
 		"_pragma=foreign_keys(1)",
 		fmt.Sprintf("_pragma=busy_timeout(%d)", c.BusyTimeout),
+	}
+	if c.ImmediateTransactions {
+		params = append(params, "_txlock=immediate")
 	}
 	if c.WAL {
 		params = append(params,
