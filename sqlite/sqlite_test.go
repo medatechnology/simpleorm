@@ -217,3 +217,20 @@ func TestImmediateTransactionsAcquireWriteLockAtBegin(t *testing.T) {
 		t.Fatal("second transaction unexpectedly acquired the write lock")
 	}
 }
+
+func TestFileURIWithExistingParameters(t *testing.T) {
+	path := "file:" + filepath.Join(t.TempDir(), "uri.db") + "?mode=rwc"
+	database, err := NewDatabase(SqliteConfig{Path: path, WAL: true, ImmediateTransactions: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	transaction, err := database.BeginTransaction()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer transaction.Rollback()
+	if result := transaction.ExecOneSQL("CREATE TABLE example (id INTEGER)"); result.Error != nil {
+		t.Fatal(result.Error)
+	}
+}

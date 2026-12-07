@@ -58,7 +58,11 @@ func (c *SqliteConfig) dsn() string {
 			"_pragma=synchronous(NORMAL)",
 		)
 	}
-	return c.Path + "?" + strings.Join(params, "&")
+	separator := "?"
+	if strings.Contains(c.Path, "?") {
+		separator = "&"
+	}
+	return c.Path + separator + strings.Join(params, "&")
 }
 
 // Validate checks the configuration.
@@ -111,7 +115,7 @@ func NewDatabaseContext(ctx context.Context, cfg SqliteConfig) (SqliteDirectDB, 
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	if dir := filepath.Dir(cfg.Path); dir != "" && dir != "." {
+	if dir := filepath.Dir(cfg.Path); !strings.HasPrefix(cfg.Path, "file:") && dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			return nil, fmt.Errorf("sqlite: create dir: %w", err)
 		}
